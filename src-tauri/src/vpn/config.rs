@@ -7,6 +7,26 @@ use std::net::IpAddr;
 pub const DEFAULT_PORT: u16 = 2080;
 pub const DEFAULT_REMOTE_DNS: &str = "1.1.1.1";
 
+/// Iranian services that are NOT on .ir but block foreign IPs (shops, banks/payment, streaming,
+/// messengers, exchanges, news). With "bypass Iran" on they go direct, so they open fast and don't
+/// answer "access denied from your country" when the VPN exit is abroad. Suffix match (sub-domains too).
+pub const IR_DIRECT: &[&str] = &[
+    "digikala.com", "dkstatics-public.digikala.com", "aparat.com", "filimo.com", "telewebion.com", "tamasha.com",
+    "varzesh3.com", "namava.ir", "sheypoor.com", "torob.com", "basalam.com", "okala.com", "jabama.com",
+    "snapp.taxi", "snappfood.ir", "tapsi.ir", "divar.ir", "cafebazaar.ir", "myket.ir", "bale.ai", "eitaa.com",
+    "rubika.ir", "igap.net", "gap.im", "soroush-app.ir", "zarinpal.com", "vandar.io", "ramzinex.com",
+    "excoino.com", "tgju.org", "tasnimnews.com", "mehrnews.com", "yjc.news", "ninisite.com", "digiato.com",
+    "zoomit.ir", "arvancloud.ir", "arvancloud.com", "arvanstorage.ir", "cdn.ir", "parsaspace.com",
+    "iranserver.com", "mihanwebhost.com", "time.ir", "shatel.ir", "irancell.ir", "mci.ir", "asiatech.ir",
+];
+
+/// sing-box: .ir + the list above as one `domain_suffix` matcher.
+fn ir_suffixes() -> Value {
+    let mut v: Vec<String> = vec![".ir".into()];
+    v.extend(IR_DIRECT.iter().map(|d| d.to_string()));
+    json!(v)
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Opts {
@@ -26,6 +46,12 @@ pub struct Opts {
     pub allow_lan: bool,
     /// Xray only: split the TLS ClientHello into small pieces (helps against SNI filtering / DPI)
     pub fragment: bool,
+    /// "bypass" sends selected apps/domains directly; "only" tunnels only selected apps/domains.
+    pub split_mode: String,
+    /// Newline/comma separated domain suffixes, IPs, and CIDRs.
+    pub split_domains: Vec<String>,
+    /// Newline/comma separated process names (for example chrome.exe).
+    pub split_apps: Vec<String>,
 }
 
 impl Default for Opts {
@@ -39,6 +65,9 @@ impl Default for Opts {
             block_quic: true,
             allow_lan: false,
             fragment: false,
+            split_mode: "bypass".into(),
+            split_domains: Vec::new(),
+            split_apps: Vec::new(),
         }
     }
 }
@@ -133,6 +162,51 @@ fn tun_direct_dns(o: &Opts, sys_dns: Option<&str>) -> Value {
     }
 }
 
+/// Normalize user-supplied route selectors. Invalid values are ignored, never interpolated into
+/// generated configuration. Domain suffixes are lower-cased and stripped of a leading dot.
+fn split_selectors(o: &Opts) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let domains: Vec<String> = o.split_domains.iter()
+        .flat_map(|s| s.split(|c| c == '\n' || c == '\r' || c == ',' || c == ';'))
+        .map(|s| s.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| s.parse::<IpAddr>().is_err() && !s.contains('/') && !s.is_empty() && s.len() <= 253 && s.split('.').all(|part| !part.is_empty() && part.len() <= 63 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')))
+        .collect();
+    let mut ips = Vec::new();
+    for raw in o.split_domains.iter().flat_map(|s| s.split(|c| c == '\n' || c == '\r' || c == ',' || c == ';')).map(str::trim) {
+        if raw.contains('/') {
+            if let Some((ip, bits)) = raw.split_once('/') {
+                let max = if ip.parse::<std::net::Ipv4Addr>().is_ok() { 32 } else if ip.parse::<std::net::Ipv6Addr>().is_ok() { 128 } else { 0 };
+                if let Ok(n) = bits.parse::<u8>() { if max > 0 && n <= max { ips.push(format!("{ip}/{n}")); } }
+            }
+        } else if let Ok(ip) = raw.parse::<IpAddr>() {
+            let bits = if ip.is_ipv4() { 32 } else { 128 };
+            ips.push(format!("{ip}/{bits}"));
+        }
+    }
+    let apps: Vec<String> = o.split_apps.iter()
+        .flat_map(|s| s.split(|c| c == '\n' || c == '\r' || c == ',' || c == ';'))
+        .map(str::trim).map(|s| s.trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('/') && !s.contains('\\') && !s.contains(':') && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')))
+        .collect();
+    (domains, ips, apps)
+}
+
+fn push_split_rules(rules: &mut Vec<Value>, o: &Opts) {
+    let (domains, ips, apps) = split_selectors(o);
+    let only = o.split_mode == "only";
+    let outbound = if only { "proxy" } else { "direct" };
+    if !apps.is_empty() { rules.push(json!({ "process_name": apps, "outbound": outbound })); }
+    if !domains.is_empty() { rules.push(json!({ "domain_suffix": domains, "outbound": outbound })); }
+    if !ips.is_empty() { rules.push(json!({ "ip_cidr": ips, "outbound": outbound })); }
+}
+
+fn push_split_dns_rules(rules: &mut Vec<Value>, o: &Opts) {
+    let (domains, _, _) = split_selectors(o);
+    if !domains.is_empty() {
+        let server = if o.split_mode == "only" { "dns-remote" } else { "dns-local" };
+        rules.push(json!({ "domain_suffix": domains, "server": server }));
+    }
+}
+
 /// `exclude`: addresses that must never enter the TUN (the VPN server itself). Belt and braces next to
 /// the process_name rule: if Windows can't tell which process owns a socket, Xray's connection to its
 /// server would loop back into the TUN and nothing would load.
@@ -165,10 +239,15 @@ pub fn build_tun_front(o: &Opts, socks_port: u16, clash_port: u16, secret: &str,
     if o.block_quic {
         rules.push(json!({ "network": "udp", "port": 443, "action": "reject" }));
     }
-    if o.bypass_iran {
-        dns_rules.push(json!({ "domain_suffix": [".ir"], "server": "dns-local" }));
-        rules.push(json!({ "domain_suffix": [".ir"], "outbound": "direct" }));
+    if let Some(g) = crate::guard::active() {
+        crate::guard::singbox_rules(&g, &mut dns_rules, &mut rules);
     }
+    if o.bypass_iran {
+        dns_rules.push(json!({ "domain_suffix": ir_suffixes(), "server": "dns-local" }));
+        rules.push(json!({ "domain_suffix": ir_suffixes(), "outbound": "direct" }));
+    }
+    push_split_dns_rules(&mut dns_rules, o);
+    push_split_rules(&mut rules, o);
     json!({
         "log": { "level": "warn", "timestamp": true },
         "dns": {
@@ -184,7 +263,7 @@ pub fn build_tun_front(o: &Opts, socks_port: u16, clash_port: u16, secret: &str,
         ],
         "route": {
             "rules": rules,
-            "final": "proxy",
+            "final": if o.split_mode == "only" { "direct" } else { "proxy" },
             "auto_detect_interface": true,
             "default_domain_resolver": { "server": "dns-local", "strategy": "prefer_ipv4" }
         },
@@ -222,10 +301,15 @@ pub fn build(outbound: &Value, o: &Opts, clash_port: u16, secret: &str, log_leve
     if o.block_quic {
         rules.push(json!({ "network": "udp", "port": 443, "action": "reject" }));
     }
-    if o.bypass_iran {
-        dns_rules.push(json!({ "domain_suffix": [".ir"], "server": "dns-local" }));
-        rules.push(json!({ "domain_suffix": [".ir"], "outbound": "direct" }));
+    if let Some(g) = crate::guard::active() {
+        crate::guard::singbox_rules(&g, &mut dns_rules, &mut rules);
     }
+    if o.bypass_iran {
+        dns_rules.push(json!({ "domain_suffix": ir_suffixes(), "server": "dns-local" }));
+        rules.push(json!({ "domain_suffix": ir_suffixes(), "outbound": "direct" }));
+    }
+    push_split_dns_rules(&mut dns_rules, o);
+    push_split_rules(&mut rules, o);
     json!({
         "log": { "level": log_level, "timestamp": true },
         "dns": {
@@ -239,7 +323,7 @@ pub fn build(outbound: &Value, o: &Opts, clash_port: u16, secret: &str, log_leve
         "outbounds": [ prep(outbound, "proxy"), { "type": "direct", "tag": "direct" } ],
         "route": {
             "rules": rules,
-            "final": "proxy",
+            "final": if o.split_mode == "only" { "direct" } else { "proxy" },
             "auto_detect_interface": true,
             "default_domain_resolver": { "server": "dns-local", "strategy": "prefer_ipv4" }
         },
@@ -292,6 +376,32 @@ mod tests {
         assert_eq!(dns_server("78.157.42.100", "d", false)["type"], "udp");
         assert_eq!(dns_server("[2606:4700::1111]:53", "d", false)["server_port"], 53);
     }
+    #[test]
+    fn iran_bypass_list() {
+        let c = build(&json!({ "type": "vless", "server": "1.2.3.4", "server_port": 443 }), &Opts::default(), 1, "s", "warn", None);
+        let rules = c["route"]["rules"].as_array().unwrap();
+        let r = rules.iter().find(|r| r["outbound"] == "direct" && r["domain_suffix"].is_array()).unwrap();
+        let list: Vec<&str> = r["domain_suffix"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert!(list.contains(&".ir") && list.contains(&"digikala.com"));
+    }
+    #[test]
+    fn custom_split_modes_and_validation() {
+        let ob = json!({ "type": "vless", "server": "1.2.3.4", "server_port": 443 });
+        let mut o = Opts::default();
+        o.mode = "tun".into();
+        o.split_apps = vec!["chrome.exe, game.exe".into(), "bad/name.exe".into()];
+        o.split_domains = vec![".example.com\n10.2.0.0/16\ninvalid domain\n2001:db8::1".into()];
+        let bypass = build_tun_front(&o, 2080, 9090, "s", None, Some("5.6.7.8"));
+        let rules = bypass["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["process_name"] == json!(["chrome.exe", "game.exe"]) && r["outbound"] == "direct"));
+        assert!(rules.iter().any(|r| r["domain_suffix"] == json!(["example.com"]) && r["outbound"] == "direct"));
+        assert!(rules.iter().any(|r| r["ip_cidr"] == json!(["10.2.0.0/16", "2001:db8::1/128"])));
+        o.split_mode = "only".into();
+        let only = build_tun_front(&o, 2080, 9090, "s", None, Some("5.6.7.8"));
+        assert_eq!(only["route"]["final"], "direct");
+        assert!(only["route"]["rules"].as_array().unwrap().iter().any(|r| r["process_name"] == json!(["chrome.exe", "game.exe"]) && r["outbound"] == "proxy"));
+    }
+
     #[test]
     fn domain_server_prefers_v4() {
         let ob = json!({ "type": "vless", "server": "cdn.example.com", "server_port": 80 });

@@ -1,6 +1,8 @@
 mod applog;
 mod dns;
 mod gameping;
+mod geo;
+mod guard;
 mod monitor;
 mod netinfo;
 mod ping;
@@ -33,6 +35,8 @@ pub fn run() {
             if let Err(e) = tray::init(app.handle()) {
                 applog::warn("app", format!("آیکون کنار ساعت ساخته نشد: {e}"));
             }
+            geo::init(app.handle());
+            guard::init(app.handle());
             vpn::init(app.handle());
             let v = app.package_info().version.to_string();
             applog::info("app", format!("PacketYellow v{v} (بتا) شروع شد · {} {} · ادمین: {}", std::env::consts::OS, std::env::consts::ARCH, if sys::is_admin() { "بله" } else { "نه" }));
@@ -47,6 +51,8 @@ pub fn run() {
             speed::speed_test,
             speed::speed_cancel,
             netinfo::network_info,
+            netinfo::network_diagnose,
+            netinfo::network_repair,
             netinfo::net_signature,
             monitor::start_monitor,
             monitor::stop_monitor,
@@ -74,6 +80,13 @@ pub fn run() {
             sys::app_relaunch_admin,
             sys::check_update,
             tray::tray_action,
+            geo::geo_servers,
+            geo::geo_clear,
+            guard::guard_state,
+            guard::guard_save,
+            guard::guard_reset,
+            guard::guard_update,
+            guard::guard_test,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PacketYellow")

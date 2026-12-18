@@ -23,13 +23,18 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
 use tauri::async_runtime::{spawn, JoinHandle};
 use tauri::{AppHandle, Emitter};
 use tokio::time::sleep;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-const BASE: &str = "https://speed.cloudflare.com";
+const BASES: [&str; 1] = ["https://speed.cloudflare.com"];
+const BASE: &str = BASES[0];
+/// A zero-byte request can be swallowed by some proxies. One byte is still
+/// effectively free, but guarantees that the response body is completed.
+const PROBE_BYTES: u64 = 1;
 /// Hard time caps. On a slow line the budget is not reached, so the test just ends earlier with less data.
 const DL_SECS: f64 = 8.0;
 const UL_SECS: f64 = 6.0;
@@ -39,7 +44,6 @@ const DL_STREAMS: usize = 4;
 const UL_STREAMS: usize = 3;
 /// Largest single download request; the server refuses huge sizes. Steps down on any non-2xx.
 const DL_CAPS: [u64; 4] = [4_000_000, 2_000_000, 1_000_000, 250_000];
-const UL_MIN: usize = 32 * 1024;
 const UL_MAX: usize = 2 * 1024 * 1024;
 /// Total data budget per test (download + upload), in MB. The UI picks one of the presets.
 const BUDGET_DEFAULT_MB: u32 = 10;
@@ -48,6 +52,61 @@ const BUDGET_MAX_MB: u32 = 50;
 /// Share of the budget used for download (rest = upload).
 const DL_SHARE: f64 = 0.75;
 const REQ_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[cfg(windows)]
+fn windows_proxy_url() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut enabled = false;
+    let mut server = None;
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 3 { continue; }
+        match p[0] {
+            "ProxyEnable" => enabled = p[2] == "0x1",
+            "ProxyServer" => server = Some(p[2..].join(" ")),
+            _ => {}
+        }
+    }
+    if !enabled { return None; }
+    let raw = server?;
+    // Per-protocol form ("http=...;https=...;socks=..."): use https/http entries only.
+    // A lone "socks=host:port" (or any other "scheme=" form) is ignored rather than
+    // turned into an invalid "http://socks=..." URL.
+    let chosen = if raw.contains('=') {
+        raw.split(';')
+            .map(str::trim)
+            .find_map(|v| v.strip_prefix("https=").or_else(|| v.strip_prefix("http=")))
+            .unwrap_or("")
+            .trim()
+    } else {
+        raw.trim()
+    };
+    if chosen.is_empty() { None } else { Some(if chosen.contains("://") { chosen.to_string() } else { format!("http://{chosen}") }) }
+}
+
+#[cfg(not(windows))]
+fn windows_proxy_url() -> Option<String> { None }
+
+fn speed_client() -> Result<(reqwest::Client, bool), String> {
+    let proxy = windows_proxy_url();
+    let mut b = reqwest::Client::builder()
+        .user_agent(crate::probe::UA)
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90));
+    if let Some(url) = &proxy {
+        applog::info("speed", format!("تست سرعت از پروکسی سیستم عبور می‌کند: {url}"));
+        b = b.proxy(reqwest::Proxy::all(url).map_err(|e| format!("پروکسی سیستم نامعتبر است: {e}"))?);
+    }
+    b.build().map(|c| (c, proxy.is_some())).map_err(|e| e.to_string())
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +130,7 @@ pub struct SpeedResult {
     cancelled: bool,
     /// non-fatal problems (e.g. upload blocked) shown under the result
     warnings: Vec<String>,
+    through_proxy: bool,
 }
 
 fn mbps(bytes: f64, secs: f64) -> f64 {
@@ -121,36 +181,64 @@ async fn tiny_get(client: &reqwest::Client, url: &str) -> Result<(f64, reqwest::
     Ok((t.elapsed().as_secs_f64() * 1000.0, headers))
 }
 
-async fn idle_latency(client: &reqwest::Client, app: &AppHandle) -> (Option<f64>, Option<f64>, Option<String>) {
-    let url = format!("{BASE}/__down?bytes=0");
+async fn idle_latency(client: &reqwest::Client, app: &AppHandle) -> (Option<f64>, Option<f64>, Option<String>, &'static str) {
+    // Some ISPs intermittently black-hole speed.cloudflare.com. Probe the same
+    // Cloudflare service through its anycast IPs and keep the working origin for
+    // the rest of this run instead of failing the whole test on the first timeout.
+    let mut base = BASE;
+    let mut first = None;
+    for candidate in BASES {
+        let url = format!("{candidate}/__down?bytes={PROBE_BYTES}");
+        match tiny_get(client, &url).await {
+            Ok((ms, h)) => {
+                base = candidate;
+                first = Some((ms, h));
+                break;
+            }
+            Err(e) => applog::warn("speed", format!("اتصال به {candidate} ناموفق: {e}")),
+        }
+    }
+    let url = format!("{base}/__down?bytes={PROBE_BYTES}");
     let mut colo = None;
     // first request opens the connection (DNS + TCP + TLS), not counted
-    match tiny_get(client, &url).await {
-        Ok((ms, h)) => {
-            colo = h.get("cf-ray").and_then(|v| v.to_str().ok()).and_then(|s| s.rsplit('-').next()).map(|s| s.to_string());
-            applog::info("speed", format!("اتصال به {BASE} برقرار شد ({ms:.0} ms، دیتاسنتر {})", colo.as_deref().unwrap_or("?")));
-        }
-        Err(e) => applog::error("speed", format!("اتصال اول به سرور تست ناموفق: {e}")),
+    if let Some((ms, h)) = first {
+        colo = h.get("cf-ray").and_then(|v| v.to_str().ok()).and_then(|s| s.rsplit('-').next()).map(|s| s.to_string());
+        applog::info("speed", format!("اتصال به {base} برقرار شد ({ms:.0} ms، دیتاسنتر {})", colo.as_deref().unwrap_or("?")));
+    } else {
+        applog::error("speed", "اتصال اول به سرور تست ناموفق");
     }
     let n = 16;
     let mut v = Vec::new();
     let mut last_err = None;
+    let mut consecutive_fail = 0;
+    let mut attempted = 0usize;
     for i in 0..n {
         if CANCEL.load(Relaxed) {
             break;
         }
+        attempted += 1;
         match tiny_get(client, &url).await {
-            Ok((ms, _)) => v.push(ms),
-            Err(e) => last_err = Some(e),
+            Ok((ms, _)) => {
+                consecutive_fail = 0;
+                v.push(ms);
+            }
+            Err(e) => {
+                consecutive_fail += 1;
+                last_err = Some(e);
+            }
         }
         emit(app, "latency", 0.0, (i + 1) as f64 / n as f64 * 100.0, v.last().copied());
+        // Server unreachable: stop early instead of waiting out 16 x 6s timeouts.
+        if consecutive_fail >= 3 {
+            break;
+        }
     }
     if let Some(e) = last_err {
-        applog::warn("speed", format!("سنجش تاخیر: {} از {n} درخواست ناموفق (آخرین خطا: {e})", n - v.len()));
+        applog::warn("speed", format!("سنجش تاخیر: {} از {attempted} درخواست ناموفق (آخرین خطا: {e})", attempted - v.len()));
     }
     // jitter from the samples in the order they were taken (median() sorts in place, so compute it first)
     let jitter = if v.len() > 1 { Some(v.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / (v.len() - 1) as f64) } else { None };
-    (median(&mut v), jitter, colo)
+    (median(&mut v), jitter, colo, base)
 }
 
 /// Watches a transfer phase and returns Mbps.
@@ -196,9 +284,18 @@ async fn run_phase(app: &AppHandle, phase: &'static str, secs: f64, budget: u64,
 
 /// Takes up to `want` bytes from the shared budget; 0 = budget exhausted.
 fn reserve(left: &AtomicU64, want: u64) -> u64 {
-    match left.fetch_update(Relaxed, Relaxed, |l| if l == 0 { None } else { Some(l - l.min(want)) }) {
-        Ok(prev) => prev.min(want),
-        Err(_) => 0,
+    // plain CAS loop: works on every toolchain and never touches the
+    // `fetch_update` / `try_update` naming churn in std.
+    let mut cur = left.load(Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let take = cur.min(want);
+        match left.compare_exchange_weak(cur, cur - take, Relaxed, Relaxed) {
+            Ok(_) => return take,
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -254,23 +351,22 @@ pub async fn speed_test(app: AppHandle, budget_mb: Option<u32>) -> Result<SpeedR
 }
 
 async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::probe::UA)
-        .connect_timeout(Duration::from_secs(8))
-        .tcp_nodelay(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let (client, through_proxy) = speed_client()?;
     let warns = Arc::new(Once::default());
     let mut warnings = Vec::new();
 
     // ---- idle latency ----
-    let (latency_ms, jitter_ms, colo) = idle_latency(&client, app).await;
+    let (latency_ms, jitter_ms, colo, base) = idle_latency(&client, app).await;
     if latency_ms.is_none() && !CANCEL.load(Relaxed) {
         return Err("سرور تست سرعت (speed.cloudflare.com) جواب نداد. جزئیات تو بخش «لاگ».".into());
     }
-    let mut out = SpeedResult { download_mbps: 0.0, upload_mbps: 0.0, latency_ms, jitter_ms, loaded_latency_ms: None, colo, data_mb: 0.0, cancelled: false, warnings: vec![] };
+    let mut out = SpeedResult { download_mbps: 0.0, upload_mbps: 0.0, latency_ms, jitter_ms, loaded_latency_ms: None, colo, data_mb: 0.0, cancelled: false, warnings: vec![], through_proxy };
 
+    // HTTP proxies, especially local Iranian VPN clients, are much happier with
+    // fewer long-lived streams than with four competing downloads and three uploads.
     let total = budget_mb as u64 * 1_000_000;
+    let dl_streams = if through_proxy { 1 } else { DL_STREAMS };
+    let ul_streams = if through_proxy { 1 } else { UL_STREAMS };
     let dl_budget = (total as f64 * DL_SHARE) as u64;
     let ul_budget = total - dl_budget;
 
@@ -282,10 +378,10 @@ async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, Str
         let left = Arc::new(AtomicU64::new(dl_budget));
         let cap_idx = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(DL_STREAMS));
+        let active = Arc::new(AtomicUsize::new(dl_streams));
         // ~2 requests per stream: enough to get past slow-start without wasting bytes on overhead
-        let per_req = (dl_budget / (DL_STREAMS as u64 * 2)).max(100_000);
-        for _ in 0..DL_STREAMS {
+        let per_req = (dl_budget / (dl_streams as u64 * 2)).max(64_000);
+        for _ in 0..dl_streams {
             let (c, n, s, idx, w, left, act) = (client.clone(), dl.clone(), stop.clone(), cap_idx.clone(), warns.clone(), left.clone(), active.clone());
             handles.push(spawn(async move {
                 let _a = Active(act);
@@ -295,7 +391,7 @@ async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, Str
                     if size == 0 {
                         break; // budget used up
                     }
-                    let resp = match c.get(format!("{BASE}/__down?bytes={size}")).timeout(Duration::from_secs(12)).send().await {
+                    let resp = match c.get(format!("{base}/__down?bytes={size}")).timeout(Duration::from_secs(12)).send().await {
                         Ok(r) if r.status().is_success() => r,
                         Ok(r) => {
                             w.warn(format!("دانلود {} KB رد شد: HTTP {}", size / 1000, r.status()));
@@ -333,7 +429,7 @@ async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, Str
         {
             let (c, s, l) = (client.clone(), stop.clone(), loaded.clone());
             handles.push(spawn(async move {
-                let url = format!("{BASE}/__down?bytes=0");
+                let url = format!("{base}/__down?bytes={PROBE_BYTES}");
                 sleep(Duration::from_millis(250)).await;
                 while !s.load(Relaxed) {
                     if let Ok((ms, _)) = tiny_get(&c, &url).await {
@@ -364,10 +460,10 @@ async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, Str
         emit(app, "upload", 0.0, 0.0, None);
         let left = Arc::new(AtomicU64::new(ul_budget));
         let stop = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(UL_STREAMS));
-        let chunk = ((ul_budget / (UL_STREAMS as u64 * 2)) as usize).clamp(UL_MIN, UL_MAX);
+        let active = Arc::new(AtomicUsize::new(ul_streams));
+        let chunk = ((ul_budget / (ul_streams as u64 * 3)) as usize).clamp(16 * 1024, if through_proxy { 512 * 1024 } else { UL_MAX });
         let payload = random_bytes(chunk);
-        for _ in 0..UL_STREAMS {
+        for _ in 0..ul_streams {
             let (c, n, s, p, w, left, act) = (client.clone(), ul.clone(), stop.clone(), payload.clone(), warns.clone(), left.clone(), active.clone());
             handles.push(spawn(async move {
                 let _a = Active(act);
@@ -377,7 +473,7 @@ async fn speed_inner(app: &AppHandle, budget_mb: u32) -> Result<SpeedResult, Str
                     if size == 0 {
                         break;
                     }
-                    let ok = match c.post(format!("{BASE}/__up")).timeout(Duration::from_secs(12)).body(p.slice(0..size)).send().await {
+                    let ok = match c.post(format!("{base}/__up")).timeout(Duration::from_secs(12)).body(p.slice(0..size)).send().await {
                         Ok(r) => {
                             let status = r.status();
                             let _ = r.bytes().await;

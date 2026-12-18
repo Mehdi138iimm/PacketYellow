@@ -9,6 +9,17 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, UdpSocket};
 use std::time::Duration;
+#[cfg(target_os = "windows")]
+use std::process::Command;
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkActionResult {
+    pub summary: String,
+    pub problem: bool,
+    pub repairable: bool,
+    pub details: Vec<String>,
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -830,6 +841,63 @@ pub async fn network_info() -> Result<NetInfo, String> {
         ),
     );
     Ok(info)
+}
+
+#[tauri::command]
+pub async fn network_diagnose() -> Result<NetworkActionResult, String> {
+    let n = network_info().await?;
+    let mut details = Vec::new();
+    // The gateway is only collected from PowerShell on Windows; on other platforms
+    // a missing gateway just means "unknown", not "broken", so don't report it.
+    if cfg!(windows) && (n.primary_iface.is_none() || n.gateway.is_none()) {
+        details.push("مسیر پیش‌فرض یا گیت‌وی پیدا نشد".into());
+    }
+    if n.dns_servers.is_empty() {
+        details.push("DNS سیستم پیدا نشد".into());
+    }
+    if n.public_ip.is_none() && n.public_ip6.is_none() {
+        details.push("اتصال اینترنت از هیچ مسیر عمومی جواب نداد".into());
+    }
+    if n.system_proxy.is_some() && !n.vpn {
+        details.push("پروکسی سیستم فعال است ولی تونل سالم شناسایی نشد".into());
+    }
+    let problem = !details.is_empty();
+    Ok(NetworkActionResult {
+        summary: if problem { format!("{} مورد نیاز به بررسی دارد", details.len()) } else { "شبکه سالم به نظر می‌رسد؛ گیت‌وی، DNS و مسیر اینترنت پاسخ می‌دهند".into() },
+        problem,
+        repairable: cfg!(windows) && problem,
+        details,
+    })
+}
+
+#[tauri::command]
+pub async fn network_repair() -> Result<NetworkActionResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut details = Vec::new();
+        let commands = [
+            ("پاک‌سازی DNS", "ipconfig", vec!["/flushdns"]),
+            ("بازنشانی Winsock", "netsh", vec!["winsock", "reset"]),
+            ("بازنشانی TCP/IP", "netsh", vec!["int", "ip", "reset"]),
+        ];
+        for (label, cmd, args) in commands {
+            match Command::new(cmd).args(args).output() {
+                Ok(o) if o.status.success() => details.push(format!("{label}: انجام شد")),
+                Ok(o) => details.push(format!("{label}: کد {}", o.status.code().unwrap_or(-1))),
+                Err(e) => details.push(format!("{label}: {e}")),
+            }
+        }
+        return Ok(NetworkActionResult {
+            summary: "فیکس شبکه اجرا شد؛ برای اثر کامل بازنشانی TCP/IP، ویندوز ممکن است ری‌استارت بخواهد".into(),
+            problem: false,
+            repairable: false,
+            details,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("فیکس خودکار فعلاً فقط برای ویندوز فعال است".into())
+    }
 }
 
 /* ------------------------------------------------------------------ quick fingerprint (auto VPN mode) */

@@ -4,7 +4,7 @@
 //! most Iranian servers run (3x-ui, Marzban, Hiddify, ...) are written and tested against it, so a link
 //! that works in v2rayN works here too. sing-box is still used for Hysteria2 / TUIC / Hysteria and as
 //! the TUN front-end (see `config::build_tun_front`), exactly like v2rayN does.
-use super::config::Opts;
+use super::config::{Opts, IR_DIRECT};
 use super::link::{self, csv, get, is_ip, parse_query, parse_uri, port_of, truthy, Profile, Q};
 use serde_json::{json, Map, Value};
 
@@ -349,11 +349,14 @@ fn prep(ob: &Value, tag: &str, fragment: bool) -> Value {
         if proto != "socks" {
             let st = m.entry("streamSettings").or_insert(json!({}));
             if let Value::Object(st) = st {
+                // FIX 0.5.4: fragment only makes sense for a real TLS ClientHello. REALITY already hides
+                // the SNI (fragmenting it only slows the handshake down) and "none" has no ClientHello.
+                let tls = st.get("security").and_then(|v| v.as_str()) == Some("tls");
                 let so = st.entry("sockopt").or_insert(json!({}));
                 if let Value::Object(so) = so {
                     // IPv4 first: broken IPv6 is the #1 cause of "connected but nothing loads" on Iranian ISPs
                     so.insert("domainStrategy".into(), json!("UseIPv4v6"));
-                    if fragment {
+                    if fragment && tls {
                         so.insert("dialerProxy".into(), json!("frag"));
                     }
                 }
@@ -363,6 +366,35 @@ fn prep(ob: &Value, tag: &str, fragment: bool) -> Value {
     o
 }
 
+/// "DNS مستقیم" from the UI -> an Xray DNS server. Before 0.5.4 this setting was silently ignored by
+/// Xray (only sing-box used it), so a poisoned ISP resolver kept breaking domain-based servers.
+/// `+local` = the query itself goes direct, never through the tunnel.
+pub fn xray_dns(input: &str) -> Option<Value> {
+    let s = input.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    for (from, to) in [("https://", "https+local://"), ("tcp://", "tcp+local://"), ("quic://", "quic+local://"), ("h3://", "https+local://")] {
+        if let Some(r) = s.strip_prefix(from) {
+            let r = if from == "https://" || from == "h3://" { if r.contains('/') { r.to_string() } else { format!("{r}/dns-query") } } else { r.to_string() };
+            return Some(json!(format!("{to}{r}")));
+        }
+    }
+    let s = s.strip_prefix("udp://").unwrap_or(s);
+    if s.starts_with("tls://") {
+        return None; // Xray has no DoT client
+    }
+    // 1.2.3.4 · 1.2.3.4:53 · [v6]:53 · dns.example.com
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse::<u16>().ok()),
+        _ => (s.trim_matches(|c| c == '[' || c == ']').to_string(), None),
+    };
+    Some(match port {
+        Some(p) if p != 53 => json!({ "address": host, "port": p }),
+        _ => json!(host),
+    })
+}
+
 fn freedom(tag: &str) -> Value {
     json!({ "protocol": "freedom", "tag": tag, "settings": { "domainStrategy": "UseIPv4v6" } })
 }
@@ -370,26 +402,46 @@ fn freedom(tag: &str) -> Value {
 /// Config for a real connection: one SOCKS inbound (it also speaks HTTP on the same port), the
 /// server as the first (= default) outbound, stats over the metrics HTTP endpoint.
 /// `dns`: plain DNS server IP for Xray's own lookups (TUN mode), None = system resolver.
-pub fn build(outbound: &Value, o: &Opts, port: u16, metrics_port: u16, dns: Option<&str>) -> Value {
+/// `geo`: geoip.dat + geosite.dat sit next to xray.exe (they ship in the official zip), so
+/// "bypass Iran" can use the full Iranian IP ranges + domain list instead of only `.ir`.
+pub fn build(outbound: &Value, o: &Opts, port: u16, metrics_port: u16, dns: Option<&str>, geo: bool) -> Value {
     let listen = if o.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let mut rules = vec![json!({ "type": "field", "ip": PRIVATE, "outboundTag": "direct" })];
     if o.block_quic {
         rules.push(json!({ "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }));
     }
+    if let Some(g) = crate::guard::active() {
+        rules.extend(crate::guard::xray_rules(&g));
+    }
     if o.bypass_iran {
-        rules.push(json!({ "type": "field", "domain": ["domain:ir"], "outboundTag": "direct" }));
+        let mut domains: Vec<String> = vec!["domain:ir".into()];
+        domains.extend(IR_DIRECT.iter().map(|d| format!("domain:{d}")));
+        if geo {
+            domains.push("geosite:category-ir".into());
+        }
+        rules.push(json!({ "type": "field", "domain": domains, "outboundTag": "direct" }));
+        if geo {
+            // IP destinations only (routing stays "AsIs": we never resolve a domain locally just to route
+            // it, the ISP resolver would answer 10.10.34.x for filtered sites)
+            rules.push(json!({ "type": "field", "ip": ["geoip:ir"], "outboundTag": "direct" }));
+        }
     }
     let mut outbounds = vec![prep(outbound, "proxy", o.fragment), freedom("direct"), json!({ "protocol": "blackhole", "tag": "block" })];
     if o.fragment {
+        // tuned for Iranian DPI (same ballpark as Hiddify / the community presets): small pieces of the
+        // ClientHello only, so the SNI never sits in one packet; the rest of the stream is untouched
         outbounds.push(json!({
             "protocol": "freedom", "tag": "frag",
-            "settings": { "domainStrategy": "UseIPv4v6", "fragment": { "packets": "tlshello", "length": "100-200", "interval": "10-20" } }
+            "settings": { "domainStrategy": "UseIPv4v6", "fragment": { "packets": "tlshello", "length": "10-30", "interval": "2-8" } }
         }));
     }
-    let dns_servers: Vec<Value> = match dns {
-        Some(ip) => vec![json!(ip), json!("localhost")],
-        None => vec![json!("localhost")],
-    };
+    let mut dns_servers: Vec<Value> = Vec::new();
+    if let Some(ip) = dns {
+        dns_servers.push(json!(ip));
+    } else if let Some(d) = xray_dns(&o.direct_dns) {
+        dns_servers.push(d);
+    }
+    dns_servers.push(json!("localhost"));
     json!({
         "log": { "loglevel": "warning" },
         "dns": { "servers": dns_servers, "queryStrategy": "UseIPv4" },
@@ -462,5 +514,23 @@ mod tests {
         assert_eq!(p.xray["streamSettings"]["tlsSettings"]["serverName"], "cdn.example.com");
         assert_eq!(p.xray["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
         assert_eq!(bad_tag("infra/conf: failed to build outbound config with tag p12 > x"), Some(12));
+    }
+    #[test]
+    fn fragment_only_tls_and_dns() {
+        let mut o = Opts::default();
+        o.fragment = true;
+        let tls = parse("vless://id@cdn.example.com:443?type=ws&security=tls&path=%2F").unwrap();
+        let c = build(&tls.xray, &o, 2080, 1, None, true);
+        assert_eq!(c["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"], "frag");
+        let rules = c["routing"]["rules"].to_string();
+        assert!(rules.contains("geoip:ir") && rules.contains("domain:digikala.com"));
+        let r = parse("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&sni=a.com&pbk=abc&type=tcp").unwrap();
+        let c = build(&r.xray, &o, 2080, 1, None, false);
+        assert!(c["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"].is_null());
+        assert!(!c["routing"]["rules"].to_string().contains("geoip"));
+        assert_eq!(xray_dns("78.157.42.100").unwrap(), "78.157.42.100");
+        assert_eq!(xray_dns("https://dns.google").unwrap(), "https+local://dns.google/dns-query");
+        assert_eq!(xray_dns("1.1.1.1:5353").unwrap()["port"], 5353);
+        assert!(xray_dns("tls://1.1.1.1").is_none());
     }
 }

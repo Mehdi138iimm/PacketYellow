@@ -21,7 +21,7 @@ use crate::applog;
 use cores::Kind;
 use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -35,6 +35,21 @@ use tokio::time::sleep;
 
 /// pids of the running connection's cores (killed synchronously on app exit)
 static CORE_PIDS: StdMutex<Vec<u32>> = StdMutex::new(Vec::new());
+/// Bumped by every new connect and by every disconnect. A connect that sees a different value than the
+/// one it started with has been cancelled and must stop (kill its cores, return CANCELLED).
+static CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
+const CANCELLED: &str = "CANCELLED";
+
+fn is_cancelled(gen: u64) -> bool {
+    CONNECT_GEN.load(Ordering::SeqCst) != gen
+}
+
+async fn cancel_watch(gen: u64) {
+    while !is_cancelled(gen) {
+        sleep(Duration::from_millis(150)).await;
+    }
+}
+
 static TEST_PID: AtomicU32 = AtomicU32::new(0);
 static TEST_PID2: AtomicU32 = AtomicU32::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -179,7 +194,12 @@ struct Core {
 
 fn spawn_core(exe: &Path, cfg: &Path, dir: &Path, verbose: bool, name: &'static str) -> Result<Core, String> {
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("run").arg("-c").arg(cfg).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    cmd.arg("run").arg("-c").arg(cfg).current_dir(dir);
+    // Xray looks for geoip.dat / geosite.dat here (the core may live next to the app, not in `dir`)
+    if let Some(d) = exe.parent() {
+        cmd.env("XRAY_LOCATION_ASSET", d);
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(cores::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| format!("اجرای {name}: {e}"))?;
@@ -365,6 +385,12 @@ fn explain(base: &str, logs: &[String], mode: &str) -> String {
     if tail.is_empty() { base.to_string() } else { format!("{base}: {tail}") }
 }
 
+/// Live progress of `vpn_connect` for the UI timeline (1 cleanup · 2 core · 3 real request · 4 done).
+fn step(app: &AppHandle, n: u8, text: impl Into<String>) {
+    let text: String = text.into();
+    let _ = app.emit("vpn://step", json!({ "n": n, "text": text }));
+}
+
 fn mode_fa(m: &str) -> &'static str {
     match m {
         "tun" => "TUN",
@@ -437,7 +463,10 @@ async fn start_cores(p: &link::Profile, opts: &config::Opts, dir: &Path, xr: Opt
             // TUN: Xray asks the pre-tunnel DNS server itself (plain UDP from xray.exe = excluded from
             // the TUN). "localhost" would go through the Windows DNS service, which the TUN captures.
             let xdns = if tun { sys_dns.clone() } else { None };
-            write_cfg(&path, &xray::build(&ob, opts, opts.port, mport, xdns.as_deref()))?;
+            // geoip.dat / geosite.dat ship in the official Xray zip; with them "bypass Iran" covers every
+            // Iranian IP range + the community domain list, not just `.ir`
+            let geo = xr.parent().map(|d| d.join("geoip.dat").is_file() && d.join("geosite.dat").is_file()).unwrap_or(false);
+            write_cfg(&path, &xray::build(&ob, opts, opts.port, mport, xdns.as_deref(), geo))?;
             let mut c = spawn_core(&xr, &path, dir, true, "xray")?;
             if let Err(e) = wait_port(opts.port, &mut c.child, Duration::from_secs(10)).await {
                 let mut v = vec![c];
@@ -496,6 +525,7 @@ pub async fn vpn_connect(app: AppHandle, state: State<'_, VpnState>, raw: String
 }
 
 async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, opts: Option<config::Opts>) -> Result<Status, String> {
+    let my_gen = CONNECT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let mut opts = opts.unwrap_or_default();
     let auto_port = opts.port == 0;
     if auto_port {
@@ -522,7 +552,11 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
     if opts.port < 1024 {
         return Err("پورت محلی باید بین 1024 و 65535 باشه".into());
     }
+    step(&app, 1, "بستن هسته‌های جامانده و آماده کردن پورت");
     let mut g = state.run.lock().await;
+    if is_cancelled(my_gen) {
+        return Err(CANCELLED.into());
+    }
     if let Some(r) = g.take() {
         stop_running(r).await;
     }
@@ -546,6 +580,7 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
     let dir = cores::data_dir(&app)?;
     applog::info("vpn", format!("اتصال به {} ({} · {}:{}) حالت {} · هسته {}", p.name, p.proto, p.host, p.port, opts.mode, if can_xray { "Xray" } else { "sing-box" }));
 
+    step(&app, 2, format!("بالا اومدن {} · {} ({})", if can_xray { "Xray" } else { "sing-box" }, p.name, p.proto));
     let (mut cores, stats, engine) = match start_cores(&p, &opts, &dir, xr.filter(|_| can_xray), sb).await {
         Ok(v) => v,
         Err(e) => {
@@ -554,9 +589,26 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
         }
     };
     set_pids(cores.iter().filter_map(|c| c.child.id()).collect());
+    if is_cancelled(my_gen) {
+        kill_all(&mut cores).await;
+        set_pids(vec![]);
+        applog::info("vpn", "اتصال توسط کاربر لغو شد");
+        return Err(CANCELLED.into());
+    }
 
     // the part the old version skipped: does traffic actually pass?
-    let delay = match verify(opts.port).await {
+    step(&app, 3, "درخواست واقعی از داخل تونل");
+    let verified = tokio::select! {
+        r = verify(opts.port) => Some(r),
+        _ = cancel_watch(my_gen) => None,
+    };
+    let Some(verified) = verified else {
+        kill_all(&mut cores).await;
+        set_pids(vec![]);
+        applog::info("vpn", "اتصال توسط کاربر لغو شد");
+        return Err(CANCELLED.into());
+    };
+    let delay = match verified {
         Ok(d) => d,
         Err(e) => {
             sleep(Duration::from_millis(250)).await;
@@ -573,7 +625,18 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
     // TUN: the local port works, but does the *system's* traffic really enter the tunnel?
     // A plain request from this process (no proxy) must come back through the TUN adapter.
     if opts.mode == "tun" {
-        if let Err(e) = verify_system().await {
+        step(&app, 3, "چک کردن اینکه ترافیک ویندوز واقعاً وارد TUN میشه");
+        let sys_check = tokio::select! {
+            r = verify_system() => Some(r),
+            _ = cancel_watch(my_gen) => None,
+        };
+        let Some(sys_check) = sys_check else {
+            kill_all(&mut cores).await;
+            set_pids(vec![]);
+            applog::info("vpn", "اتصال توسط کاربر لغو شد");
+            return Err(CANCELLED.into());
+        };
+        if let Err(e) = sys_check {
             sleep(Duration::from_millis(250)).await;
             let lines = all_lines(&cores, 15);
             kill_all(&mut cores).await;
@@ -585,7 +648,14 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
         applog::info("vpn", "TUN تایید شد: ترافیک سیستم از تونل رد میشه");
     }
 
+    if is_cancelled(my_gen) {
+        kill_all(&mut cores).await;
+        set_pids(vec![]);
+        applog::info("vpn", "اتصال توسط کاربر لغو شد");
+        return Err(CANCELLED.into());
+    }
     let mut system_proxy = false;
+    step(&app, 4, format!("تونل جواب داد · {delay} ms"));
     if opts.mode == "proxy" {
         match tauri::async_runtime::spawn_blocking({
             let port = opts.port;
@@ -674,6 +744,8 @@ async fn connect_inner(app: AppHandle, state: State<'_, VpnState>, raw: String, 
 
 #[tauri::command]
 pub async fn vpn_disconnect(app: AppHandle, state: State<'_, VpnState>) -> Result<(), String> {
+    // cancels a connect that is still in progress (it holds the lock until it notices this)
+    CONNECT_GEN.fetch_add(1, Ordering::SeqCst);
     let r = state.run.lock().await.take();
     if let Some(r) = r {
         stop_running(r).await;
@@ -685,7 +757,12 @@ pub async fn vpn_disconnect(app: AppHandle, state: State<'_, VpnState>) -> Resul
 
 #[tauri::command]
 pub async fn vpn_status(state: State<'_, VpnState>) -> Result<Option<Status>, String> {
-    Ok(state.run.lock().await.as_ref().map(|r| r.status.clone()))
+    // While a connect is in progress it holds the lock (and there is no live status yet),
+    // so don't make the UI wait for it.
+    match tokio::time::timeout(Duration::from_millis(300), state.run.lock()).await {
+        Ok(g) => Ok(g.as_ref().map(|r| r.status.clone())),
+        Err(_) => Ok(None),
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -914,7 +991,7 @@ async fn test_singbox(app: &AppHandle, exe: &Path, dir: &Path, mut valid: Vec<(u
                 }
             })
             .collect();
-        let res: Vec<DelayRes> = run_limited(futs, 16).await;
+        let res: Vec<DelayRes> = run_limited(futs, 8).await;
         let _ = c.child.kill().await;
         TEST_PID.store(0, Ordering::SeqCst);
         out.extend(res);
@@ -975,7 +1052,7 @@ async fn test_xray(app: &AppHandle, exe: &Path, dir: &Path, mut valid: Vec<(usiz
                 }
             })
             .collect();
-        let res: Vec<DelayRes> = run_limited(futs, 16).await;
+        let res: Vec<DelayRes> = run_limited(futs, 8).await;
         let _ = c.child.kill().await;
         TEST_PID2.store(0, Ordering::SeqCst);
         out.extend(res);
@@ -1075,40 +1152,86 @@ pub struct SubResult {
 }
 
 /// Download a subscription (goes through the system proxy, so it also works while connected).
+/// One GET of a subscription. `via`: None = Windows/system default, Some(None) = no proxy at all,
+/// Some(Some(port)) = through our own running tunnel.
+async fn sub_get(url: &str, via: Option<Option<u16>>) -> Result<reqwest::Response, String> {
+    // panels (Marzban, 3x-ui, ...) pick the output format from the User-Agent; v2rayN = plain links
+    let mut b = reqwest::Client::builder().user_agent("v2rayN/7.10").timeout(Duration::from_secs(20)).connect_timeout(Duration::from_secs(8));
+    match via {
+        Some(Some(port)) => b = b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?),
+        Some(None) => b = b.no_proxy(),
+        None => {}
+    }
+    let r = b.build().map_err(|e| e.to_string())?.get(url).send().await.map_err(|e| crate::probe::err_chain(&e))?;
+    if !r.status().is_success() {
+        return Err(format!("سرور ساب جواب داد: {}", r.status()));
+    }
+    Ok(r)
+}
+
 #[tauri::command]
-pub async fn vpn_fetch_sub(url: String) -> Result<SubResult, String> {
+pub async fn vpn_fetch_sub(state: State<'_, VpnState>, url: String) -> Result<SubResult, String> {
     let url = url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("لینک ساب باید با http یا https شروع بشه".into());
     }
-    // panels (Marzban, 3x-ui, ...) pick the output format from the User-Agent; v2rayN = plain links
-    let client = reqwest::Client::builder().user_agent("v2rayN/7.10").timeout(Duration::from_secs(20)).connect_timeout(Duration::from_secs(8)).build().map_err(|e| e.to_string())?;
-    let r = client.get(&url).send().await.map_err(|e| format!("دریافت ساب: {}", crate::probe::err_chain(&e)))?;
-    if !r.status().is_success() {
-        return Err(format!("سرور ساب جواب داد: {}", r.status()));
+    // Iran: subscription domains get filtered all the time. While our tunnel is up, ask through it first
+    // (this is also what keeps the quota / expiry fresh); otherwise direct, then without any proxy
+    // (a dead proxy left by another client must not break it).
+    // try_lock: never wait behind a connect that is still in progress
+    let tunnel = state.run.try_lock().ok().and_then(|g| g.as_ref().map(|r| r.status.local_port));
+    let mut tries: Vec<Option<Option<u16>>> = Vec::new();
+    if let Some(p) = tunnel {
+        tries.push(Some(Some(p)));
     }
+    tries.push(None);
+    tries.push(Some(None));
+    let mut errs: Vec<String> = Vec::new();
+    let mut got = None;
+    for t in tries {
+        match sub_get(&url, t).await {
+            Ok(r) => {
+                got = Some(r);
+                break;
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+    let Some(r) = got else {
+        errs.dedup();
+        let hint = if tunnel.is_none() { " · احتمالاً دامنه‌ی ساب فیلتره: با یه کانفیگ دستی وصل شو و دوباره آپدیت کن" } else { "" };
+        return Err(format!("دریافت ساب: {}{hint}", errs.join(" · ")));
+    };
     let h = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(String::from);
-    let info = h("subscription-userinfo").map(|s| {
+    // Providers are annoyingly inconsistent: most use subscription-userinfo,
+    // some use an X- header or return the same key/value string in the body.
+    fn parse_sub_info(raw: &str) -> Option<SubInfo> {
         let mut i = SubInfo::default();
-        for kv in s.split(';') {
+        for kv in raw.split(';').flat_map(|x| x.split('&')).flat_map(|x| x.split(',')) {
             if let Some((k, v)) = kv.trim().split_once('=') {
-                let v = v.trim().parse::<f64>().ok().map(|x| x as u64);
-                match k.trim() {
-                    "upload" => i.upload = v,
-                    "download" => i.download = v,
-                    "total" => i.total = v,
-                    "expire" => i.expire = v,
+                let v = v.trim().trim_matches('"').parse::<f64>().ok().map(|x| x as u64);
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "upload" | "uploaded" | "up" => i.upload = v,
+                    "download" | "downloaded" | "down" => i.download = v,
+                    "total" | "quota" | "limit" => i.total = v,
+                    "expire" | "expiry" | "expiration" => i.expire = v,
                     _ => {}
                 }
             }
         }
-        i
-    });
+        if i.upload.is_some() || i.download.is_some() || i.total.is_some() || i.expire.is_some() { Some(i) } else { None }
+    }
+    let header_info = ["subscription-userinfo", "x-subscription-userinfo", "subscription-user-info", "x-subscription-user-info"]
+        .iter().find_map(|k| h(k).and_then(|v| parse_sub_info(&v)));
     let title = h("profile-title").map(|t| {
         let dec = t.strip_prefix("base64:").map(|b| link::b64(b).unwrap_or_default());
         dec.filter(|d| !d.is_empty()).unwrap_or(t)
     });
     let body = r.text().await.map_err(|e| e.to_string())?;
+    // Last chance: a few panels put quota in the response body instead of headers.
+    // Keep this deliberately narrow so a random config line is never shown as quota.
+    let body_info = parse_sub_info(&body);
+    let info = header_info.or(body_info);
     let items = vpn_parse(body);
     if items.is_empty() {
         return Err("ساب خالیه یا فرمتش شناخته نشد".into());
