@@ -1,12 +1,15 @@
 {
   "name": "packetyellow",
   "private": true,
-  "version": "0.5.3",
+  "version": "1.7.0",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
-    "vendor": "node scripts/vendor.mjs"
+    "vendor": "node scripts/vendor.mjs",
+    "check:version": "node scripts/check-version.mjs",
+    "check:js": "node scripts/check-js.mjs",
+    "test": "npm run check:version && npm run check:js"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
